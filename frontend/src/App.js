@@ -70,6 +70,15 @@ function App() {
         </div>
         <div className="topbar-right">
           <button
+            className="topbar-action topbar-run"
+            type="button"
+            title="Run Workflow"
+            onClick={() => useStore.getState().startExecution()}
+            disabled={nodes.length === 0}
+          >
+            <span>Run</span>
+          </button>
+          <button
             className={`topbar-action topbar-clear ${nodes.length === 0 ? 'is-disabled' : ''}`}
             type="button"
             title="Clear Dashboard"

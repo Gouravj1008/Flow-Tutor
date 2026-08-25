@@ -40,11 +40,19 @@ const selector = (state) => ({
   nodes: state.nodes,
   edges: state.edges,
   execution: state.execution,
+  executionHistory: state.executionHistory,
+  currentHistoryIndex: state.currentHistoryIndex,
+  isTimeTraveling: state.isTimeTraveling,
   getNodeID: state.getNodeID,
   addNode: state.addNode,
   onNodesChange: state.onNodesChange,
   onEdgesChange: state.onEdgesChange,
   onConnect: state.onConnect,
+  enterTimeTravel: state.enterTimeTravel,
+  exitTimeTravel: state.exitTimeTravel,
+  previousExecutionStep: state.previousExecutionStep,
+  nextExecutionStep: state.nextExecutionStep,
+  goToExecutionStep: state.goToExecutionStep,
 });
 
 export const PipelineUI = () => {
@@ -54,11 +62,19 @@ export const PipelineUI = () => {
     nodes,
     edges,
     execution,
+    executionHistory,
+    currentHistoryIndex,
+    isTimeTraveling,
     getNodeID,
     addNode,
     onNodesChange,
     onEdgesChange,
     onConnect,
+    enterTimeTravel,
+    exitTimeTravel,
+    previousExecutionStep,
+    nextExecutionStep,
+    goToExecutionStep,
   } = useStore(selector, shallow);
 
   const getInitNodeData = (nodeID, type) => ({ id: nodeID, nodeType: `${type}` });
@@ -97,19 +113,22 @@ export const PipelineUI = () => {
     event.dataTransfer.dropEffect = 'move';
   }, []);
 
+  const timelineIndex = currentHistoryIndex >= 0 ? currentHistoryIndex : executionHistory.length - 1;
+  const activeHistoryStep = executionHistory[timelineIndex] || null;
+
   const edgesWithExecution = edges.map((edge) => ({
     ...edge,
     data: {
       ...edge.data,
       isActive: execution.activeEdgeId === edge.id,
-      isFlowing: execution.isRunning,
+      isFlowing: execution.isRunning || execution.isTimeTraveling,
     },
   }));
 
   return (
     <div
       ref={reactFlowWrapper}
-      className={`workflow-canvas ${execution.isRunning ? 'is-executing' : ''} phase-${execution.phase}`}
+      className={`workflow-canvas ${execution.isRunning || execution.isTimeTraveling ? 'is-executing' : ''} phase-${execution.phase}`}
     >
       <ExecutionOverlay />
 
@@ -138,6 +157,82 @@ export const PipelineUI = () => {
             {execution.phase === 'flowing' && 'Preview running...'}
             {execution.phase === 'complete' && 'Preview complete'}
           </span>
+        </div>
+      )}
+
+      {!execution.isRunning && executionHistory.length > 0 && !isTimeTraveling && (
+        <button type="button" className="time-travel-trigger" onClick={enterTimeTravel}>
+          Time Travel
+        </button>
+      )}
+
+      {executionHistory.length > 0 && (
+        <div className="time-travel-panel">
+          <div className="timeline-header-row">
+            <div>
+              <span className="timeline-label">Execution Timeline</span>
+              <strong>
+                {activeHistoryStep ? `Step ${activeHistoryStep.step + 1} / ${executionHistory.length}` : `Step 0 / ${executionHistory.length}`}
+              </strong>
+            </div>
+            <div className="timeline-actions">
+              <button type="button" onClick={previousExecutionStep} disabled={timelineIndex <= 0}>Prev</button>
+              <button type="button" onClick={nextExecutionStep} disabled={timelineIndex >= executionHistory.length - 1}>Next</button>
+              {isTimeTraveling && <button type="button" className="exit-button" onClick={exitTimeTravel}>Exit</button>}
+            </div>
+          </div>
+
+          <div className="timeline-track" aria-label="Execution timeline">
+            {executionHistory.map((entry, index) => (
+              <button
+                key={`${entry.step}-${entry.timestamp}-${index}`}
+                type="button"
+                className={`timeline-node ${index === timelineIndex ? 'is-active' : ''}`}
+                onClick={() => goToExecutionStep(index)}
+                title={`${entry.summary}`}
+              >
+                <span className="timeline-dot" />
+                <span>{entry.step + 1}</span>
+              </button>
+            ))}
+          </div>
+
+          <input
+            type="range"
+            min={0}
+            max={Math.max(executionHistory.length - 1, 0)}
+            value={timelineIndex}
+            onChange={(event) => goToExecutionStep(Number(event.target.value))}
+            className="timeline-slider"
+          />
+
+          {activeHistoryStep && (
+            <div className="checkpoint-inspector">
+              <div className="inspector-topline">
+                <span>STEP {activeHistoryStep.step + 1} / {executionHistory.length}</span>
+                <span className={`inspector-status ${activeHistoryStep.status}`}>{activeHistoryStep.status}</span>
+              </div>
+              <h3>{activeHistoryStep.activeNodeId ? activeHistoryStep.activeNodeId : 'Workflow'}</h3>
+              <div className="inspector-grid">
+                <div>
+                  <label>Input</label>
+                  <p>{activeHistoryStep.activeNodeId ? `activeNodeId: ${activeHistoryStep.activeNodeId}` : 'No active node'}</p>
+                </div>
+                <div>
+                  <label>Result</label>
+                  <p>{activeHistoryStep.summary}</p>
+                </div>
+                <div>
+                  <label>Selected Branch</label>
+                  <p>{activeHistoryStep.activeEdgeId ? activeHistoryStep.activeEdgeId : 'No branch active'}</p>
+                </div>
+                <div>
+                  <label>Status</label>
+                  <p>{activeHistoryStep.status}</p>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

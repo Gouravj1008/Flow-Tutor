@@ -12,6 +12,44 @@ const PHASE_DURATIONS = {
   complete: 1200,
 };
 
+const labelFromNodeId = (nodeId) => {
+  if (!nodeId) return 'Workflow';
+  const segments = String(nodeId).split('-');
+  const base = segments.slice(0, -1).join(' ');
+  if (!base) return 'Workflow';
+  return base
+    .split(/[_-]/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+};
+
+export const createExecutionHistoryEntry = ({
+  step,
+  phase,
+  activeNodeId = null,
+  activeEdgeId = null,
+  completedNodes = [],
+  nodeEffect = null,
+  ripples = [],
+  particles = [],
+  status = 'running',
+  summary = '',
+  timestamp = Date.now(),
+}) => ({
+  step,
+  phase,
+  activeNodeId,
+  activeEdgeId,
+  completedNodes: [...new Set(completedNodes)],
+  nodeEffect,
+  ripples,
+  particles,
+  status,
+  summary: summary || `${labelFromNodeId(activeNodeId)} is ${status}.`,
+  timestamp,
+});
+
 export const buildExecutionOrder = (nodes, edges) => {
   const nodeIds = nodes.map((n) => n.id);
   const inDegree = Object.fromEntries(nodeIds.map((id) => [id, 0]));
@@ -69,7 +107,18 @@ export const simulateExecution = async ({ nodes, edges, onStep, onComplete, sign
     return map;
   }, {});
 
-  onStep({ phase: EXECUTION_PHASES.AWAKENING, activeNodeId: null, activeEdgeId: null, ripples: [] });
+  let step = 0;
+
+  onStep(createExecutionHistoryEntry({
+    step,
+    phase: EXECUTION_PHASES.AWAKENING,
+    activeNodeId: null,
+    activeEdgeId: null,
+    completedNodes: [],
+    nodeEffect: null,
+    status: 'starting',
+    summary: 'Workflow awakening started.',
+  }));
   await delay(PHASE_DURATIONS.awakening, signal);
 
   for (const nodeId of order) {
@@ -77,14 +126,19 @@ export const simulateExecution = async ({ nodes, edges, onStep, onComplete, sign
 
     const node = nodes.find((n) => n.id === nodeId);
     const ripple = createRipple(nodeId, 'activate');
+    step += 1;
 
-    onStep({
+    onStep(createExecutionHistoryEntry({
+      step,
       phase: EXECUTION_PHASES.FLOWING,
       activeNodeId: nodeId,
       activeEdgeId: null,
-      ripples: [ripple],
+      completedNodes: [],
       nodeEffect: node?.type === 'decisionEngine' ? 'split' : 'pulse',
-    });
+      ripples: [ripple],
+      status: 'running',
+      summary: `${labelFromNodeId(nodeId)} is active.`,
+    }));
 
     await delay(PHASE_DURATIONS.node, signal);
 
@@ -92,27 +146,48 @@ export const simulateExecution = async ({ nodes, edges, onStep, onComplete, sign
     for (const edge of outgoing) {
       if (signal?.aborted) return;
 
-      onStep({
+      step += 1;
+      onStep(createExecutionHistoryEntry({
+        step,
         phase: EXECUTION_PHASES.FLOWING,
         activeNodeId: nodeId,
         activeEdgeId: edge.id,
+        completedNodes: [],
+        nodeEffect: 'pulse',
         ripples: [createRipple(nodeId, 'transfer')],
         particles: [createParticleBurst(edge.source, edge.target)],
-      });
+        status: 'flowing',
+        summary: `Flowing through ${edge.id}.`,
+      }));
 
       await delay(PHASE_DURATIONS.edge, signal);
     }
 
-    onStep({
+    step += 1;
+    onStep(createExecutionHistoryEntry({
+      step,
       phase: EXECUTION_PHASES.FLOWING,
       activeNodeId: nodeId,
       activeEdgeId: null,
-      ripples: [createRipple(nodeId, 'success')],
+      completedNodes: [nodeId],
       nodeEffect: 'stabilize',
-    });
+      ripples: [createRipple(nodeId, 'success')],
+      status: 'success',
+      summary: `${labelFromNodeId(nodeId)} completed successfully.`,
+    }));
   }
 
-  onStep({ phase: EXECUTION_PHASES.COMPLETE, activeNodeId: null, activeEdgeId: null, ripples: [] });
+  step += 1;
+  onStep(createExecutionHistoryEntry({
+    step,
+    phase: EXECUTION_PHASES.COMPLETE,
+    activeNodeId: null,
+    activeEdgeId: null,
+    completedNodes: order,
+    nodeEffect: null,
+    status: 'complete',
+    summary: 'Workflow execution completed successfully.',
+  }));
   await delay(PHASE_DURATIONS.complete, signal);
   onComplete?.();
 };

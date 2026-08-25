@@ -166,13 +166,13 @@ export const BaseNode = ({ id, data, selected, type }) => {
   const theme = getCategoryTheme(schema?.category);
   const Icon = schema?.icon;
 
-  const isExecuting = execution.activeNodeId === id;
+  const isExecuting = execution.activeNodeId === id && (execution.isRunning || execution.isTimeTraveling);
   const isCompleted = execution.completedNodes?.includes(id);
   const executionClass = isExecuting
     ? 'is-executing'
     : isCompleted
       ? 'is-stabilized'
-      : execution.isRunning
+      : execution.isRunning || execution.isTimeTraveling
         ? 'is-dormant'
         : '';
 

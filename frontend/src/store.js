@@ -7,7 +7,11 @@ import {
   applyEdgeChanges,
   MarkerType,
 } from 'reactflow';
-import { simulateExecution, EXECUTION_PHASES } from './execution/executionEngine';
+import {
+  simulateExecution,
+  EXECUTION_PHASES,
+  createExecutionHistoryEntry,
+} from './execution/executionEngine';
 
 const initialNodes = [
   {
@@ -96,7 +100,37 @@ const initialExecution = {
   ripples: [],
   particles: [],
   nodeEffect: null,
+  status: 'idle',
+  summary: 'Workflow ready.',
   isRunning: false,
+  isTimeTraveling: false,
+};
+
+const createExecutionSnapshot = (entry = {}) => ({
+  ...initialExecution,
+  ...entry,
+  activeNodeId: entry.activeNodeId ?? null,
+  activeEdgeId: entry.activeEdgeId ?? null,
+  completedNodes: entry.completedNodes ?? [],
+  ripples: entry.ripples ?? [],
+  particles: entry.particles ?? [],
+  nodeEffect: entry.nodeEffect ?? null,
+  status: entry.status ?? 'idle',
+  summary: entry.summary ?? 'Workflow ready.',
+  isRunning:
+    entry.phase !== EXECUTION_PHASES.IDLE && entry.phase !== EXECUTION_PHASES.COMPLETE,
+  isTimeTraveling: Boolean(entry.isTimeTraveling),
+  step: typeof entry.step === 'number' ? entry.step : 0,
+});
+
+const invalidateExecutionHistory = (setState) => {
+  setState({
+    executionHistory: [],
+    history: [],
+    currentHistoryIndex: -1,
+    isTimeTraveling: false,
+    lastLiveExecution: initialExecution,
+  });
 };
 
 let executionController = null;
@@ -106,6 +140,11 @@ export const useStore = create((set, get) => ({
   nodes: initialNodes,
   edges: initialEdges,
   execution: initialExecution,
+  executionHistory: [],
+  history: [],
+  currentHistoryIndex: -1,
+  isTimeTraveling: false,
+  lastLiveExecution: initialExecution,
 
   getNodeID: (type) => {
     const newIDs = { ...get().nodeIDs };
@@ -119,14 +158,25 @@ export const useStore = create((set, get) => ({
 
   addNode: (node) => {
     set({ nodes: [...get().nodes, node] });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   onNodesChange: (changes) => {
-    set({ nodes: applyNodeChanges(changes, get().nodes) });
+    const nextNodes = applyNodeChanges(changes, get().nodes);
+    set({ nodes: nextNodes });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   onEdgesChange: (changes) => {
-    set({ edges: applyEdgeChanges(changes, get().edges) });
+    const nextEdges = applyEdgeChanges(changes, get().edges);
+    set({ edges: nextEdges });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   onConnect: (connection) => {
@@ -147,6 +197,9 @@ export const useStore = create((set, get) => ({
         get().edges
       ),
     });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   updateNodeField: (nodeId, fieldName, fieldValue) => {
@@ -158,6 +211,9 @@ export const useStore = create((set, get) => ({
         return node;
       }),
     });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   updateNodeDimensions: (nodeId, { width, height }) => {
@@ -172,6 +228,9 @@ export const useStore = create((set, get) => ({
         return node;
       }),
     });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   pruneNodeTargetHandles: (nodeId, validHandleIds) => {
@@ -184,39 +243,129 @@ export const useStore = create((set, get) => ({
     });
   },
 
-  setExecutionStep: (step) => {
-    const current = get().execution;
-    let completedNodes = [...current.completedNodes];
+  recordExecutionStep: (step) => {
+    const current = get();
+    const safeStep = typeof step?.step === 'number' ? step.step : current.executionHistory.length;
+    const historyEntry = createExecutionHistoryEntry({
+      step: safeStep,
+      phase: step.phase,
+      activeNodeId: step.activeNodeId ?? null,
+      activeEdgeId: step.activeEdgeId ?? null,
+      completedNodes: step.completedNodes ?? [],
+      nodeEffect: step.nodeEffect ?? null,
+      ripples: step.ripples ?? [],
+      particles: step.particles ?? [],
+      status: step.status ?? 'running',
+      summary: step.summary ?? 'Step recorded.',
+      timestamp: Date.now(),
+    });
 
-    if (current.activeNodeId && step.activeNodeId !== current.activeNodeId) {
-      completedNodes = [...new Set([...completedNodes, current.activeNodeId])];
-    }
-
-    if (step.phase === EXECUTION_PHASES.COMPLETE) {
-      completedNodes = [];
-    }
-
+    const nextHistory = [...current.executionHistory, historyEntry];
     set({
-      execution: {
-        ...current,
-        ...step,
-        completedNodes,
-        isRunning:
-          step.phase !== EXECUTION_PHASES.IDLE && step.phase !== EXECUTION_PHASES.COMPLETE,
-      },
+      executionHistory: nextHistory,
+      history: nextHistory,
+      currentHistoryIndex: nextHistory.length - 1,
+      lastLiveExecution: createExecutionSnapshot(historyEntry),
     });
   },
 
+  setExecutionStep: (step) => {
+    const current = get().execution;
+    const nextExecution = {
+      ...current,
+      ...step,
+      completedNodes: step.completedNodes ?? [...current.completedNodes],
+      isRunning: step.phase !== EXECUTION_PHASES.IDLE && step.phase !== EXECUTION_PHASES.COMPLETE,
+      isTimeTraveling: current.isTimeTraveling,
+      status: step.status ?? current.status ?? 'running',
+      summary: step.summary ?? current.summary ?? 'Workflow running.',
+      step: typeof step.step === 'number' ? step.step : current.step ?? 0,
+    };
+
+    set({ execution: nextExecution });
+
+    if (!get().isTimeTraveling) {
+      get().recordExecutionStep(nextExecution);
+    }
+  },
+
+  enterTimeTravel: () => {
+    const history = get().executionHistory;
+    if (!history.length) return;
+
+    const targetIndex = history.length - 1;
+    const snapshot = history[targetIndex];
+    const liveSnapshot = createExecutionSnapshot(get().execution || initialExecution);
+    set({
+      isTimeTraveling: true,
+      currentHistoryIndex: targetIndex,
+      execution: createExecutionSnapshot({
+        ...snapshot,
+        isTimeTraveling: true,
+      }),
+      lastLiveExecution: liveSnapshot,
+    });
+  },
+
+  exitTimeTravel: () => {
+    const fallback = get().lastLiveExecution || get().execution || initialExecution;
+    set({
+      isTimeTraveling: false,
+      currentHistoryIndex: -1,
+      execution: createExecutionSnapshot({
+        ...fallback,
+        isTimeTraveling: false,
+      }),
+    });
+  },
+
+  goToExecutionStep: (index) => {
+    const history = get().executionHistory;
+    if (!history.length) return;
+    const safeIndex = Math.max(0, Math.min(index, history.length - 1));
+    const snapshot = history[safeIndex];
+
+    set({
+      isTimeTraveling: true,
+      currentHistoryIndex: safeIndex,
+      execution: createExecutionSnapshot({
+        ...snapshot,
+        isTimeTraveling: true,
+      }),
+    });
+  },
+
+  nextExecutionStep: () => {
+    const history = get().executionHistory;
+    if (!history.length) return;
+    const nextIndex = Math.min((get().currentHistoryIndex >= 0 ? get().currentHistoryIndex : history.length - 1) + 1, history.length - 1);
+    get().goToExecutionStep(nextIndex);
+  },
+
+  previousExecutionStep: () => {
+    const history = get().executionHistory;
+    if (!history.length) return;
+    const nextIndex = Math.max((get().currentHistoryIndex >= 0 ? get().currentHistoryIndex : history.length - 1) - 1, 0);
+    get().goToExecutionStep(nextIndex);
+  },
+
   startExecution: async () => {
-    if (get().execution.isRunning) return;
+    if (get().execution.isRunning || get().nodes.length === 0) return;
 
     executionController?.abort();
     executionController = new AbortController();
 
     set({
+      executionHistory: [],
+      history: [],
+      currentHistoryIndex: -1,
+      isTimeTraveling: false,
+      lastLiveExecution: initialExecution,
       execution: {
         ...initialExecution,
         phase: EXECUTION_PHASES.AWAKENING,
+        status: 'starting',
+        summary: 'Preparing preview...',
         isRunning: true,
       },
     });
@@ -228,7 +377,20 @@ export const useStore = create((set, get) => ({
         signal: executionController.signal,
         onStep: (step) => get().setExecutionStep(step),
         onComplete: () => {
-          set({ execution: { ...initialExecution } });
+          const currentExecution = get().execution;
+          const finalExecution = createExecutionSnapshot({
+            ...currentExecution,
+            phase: EXECUTION_PHASES.COMPLETE,
+            status: 'complete',
+            summary: 'Workflow execution completed successfully.',
+            isRunning: false,
+            isTimeTraveling: false,
+          });
+          set({
+            execution: finalExecution,
+            lastLiveExecution: finalExecution,
+            isTimeTraveling: false,
+          });
         },
       });
     } catch (error) {
@@ -240,7 +402,14 @@ export const useStore = create((set, get) => ({
 
   stopExecution: () => {
     executionController?.abort();
-    set({ execution: { ...initialExecution } });
+    set({
+      execution: { ...initialExecution },
+      executionHistory: [],
+      history: [],
+      currentHistoryIndex: -1,
+      isTimeTraveling: false,
+      lastLiveExecution: initialExecution,
+    });
   },
 
   captureState: () => {
@@ -256,6 +425,9 @@ export const useStore = create((set, get) => ({
         (e) => e.source !== nodeId && e.target !== nodeId
       ),
     });
+    if (get().executionHistory.length > 0 && !get().execution.isRunning) {
+      invalidateExecutionHistory(set);
+    }
   },
 
   clearDashboard: () => {
@@ -264,6 +436,11 @@ export const useStore = create((set, get) => ({
       edges: [],
       nodeIDs: {},
       execution: { ...initialExecution },
+      executionHistory: [],
+      history: [],
+      currentHistoryIndex: -1,
+      isTimeTraveling: false,
+      lastLiveExecution: initialExecution,
     });
   },
 
@@ -273,6 +450,11 @@ export const useStore = create((set, get) => ({
       edges: [],
       nodeIDs: { apiGateway: 0, vectorMemory: 0, agentOrchestrator: 0, decisionEngine: 0, communicationHub: 0, text: 0 },
       execution: { ...initialExecution },
+      executionHistory: [],
+      history: [],
+      currentHistoryIndex: -1,
+      isTimeTraveling: false,
+      lastLiveExecution: initialExecution,
     });
   },
 }));
