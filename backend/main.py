@@ -43,12 +43,12 @@ def parse_pipeline(pipeline: Pipeline):
     # Find all nodes with 0 in-degree
     queue = [node_id for node_id, degree in in_degree.items() if degree == 0]
     visited_count = 0
-    
+
     # Process the queue
     while queue:
         current = queue.pop(0)
         visited_count += 1
-        
+
         for neighbor in adj_list[current]:
             in_degree[neighbor] -= 1
             if in_degree[neighbor] == 0:
@@ -56,7 +56,7 @@ def parse_pipeline(pipeline: Pipeline):
                 
     # If we visited all nodes that are part of the graph, there are no cycles
     is_dag = (visited_count == len(adj_list))
-    
+
     return {
         'num_nodes': num_nodes,
         'num_edges': num_edges,
