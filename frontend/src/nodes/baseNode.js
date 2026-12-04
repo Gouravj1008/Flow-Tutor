@@ -168,13 +168,25 @@ export const BaseNode = ({ id, data, selected, type }) => {
 
   const isExecuting = execution.activeNodeId === id && (execution.isRunning || execution.isTimeTraveling);
   const isCompleted = execution.completedNodes?.includes(id);
+  const isFailed = execution.failedNodeId === id;
+  const nodeResult = execution.nodeResults?.[id];
+  const isSkipped = nodeResult?.status === 'skipped';
   const executionClass = isExecuting
     ? 'is-executing'
-    : isCompleted
+    : isFailed
+      ? 'is-failed'
+      : isSkipped
+        ? 'is-dormant'
+      : isCompleted
       ? 'is-stabilized'
       : execution.isRunning || execution.isTimeTraveling
         ? 'is-dormant'
         : '';
+  const hasOutputResult =
+    schema?.type === 'output' &&
+    nodeResult?.status !== 'skipped' &&
+    Object.prototype.hasOwnProperty.call(execution.nodeResults || {}, id);
+  const outputResult = nodeResult?.outputs?.value;
 
   const initialFields = useMemo(
     () =>
@@ -268,6 +280,50 @@ export const BaseNode = ({ id, data, selected, type }) => {
             onChange={handleFieldChange}
           />
         ))}
+        {schema.type === 'output' && (
+          <div className="node-result" aria-live="polite">
+            <span className="node-result-label">Execution result</span>
+            {hasOutputResult ? (
+              <pre className="node-result-value">{String(outputResult ?? '')}</pre>
+            ) : isSkipped ? (
+              <p className="node-result-empty">This Output was skipped by an inactive branch.</p>
+            ) : (
+              <p className="node-result-empty">
+                {execution.phase === 'failed' && execution.failedNodeId === id
+                  ? 'Execution failed before an output was produced.'
+                  : 'Run the workflow to see its result here.'}
+              </p>
+            )}
+          </div>
+        )}
+        {schema.type === 'decisionEngine' && (
+          <div className="node-result" aria-live="polite">
+            <span className="node-result-label">Decision</span>
+            {isSkipped ? (
+              <p className="node-result-empty">This node was skipped by an inactive branch.</p>
+            ) : nodeResult?.branch ? (
+              <pre className="node-result-value">Selected branch: {nodeResult.branch}</pre>
+            ) : isFailed ? (
+              <p className="node-result-empty">{execution.error || 'Decision evaluation failed.'}</p>
+            ) : (
+              <p className="node-result-empty">Run the workflow to evaluate this condition.</p>
+            )}
+          </div>
+        )}
+        {schema.type === 'vectorMemory' && (
+          <div className="node-result" aria-live="polite">
+            <span className="node-result-label">Retrieved matches</span>
+            {isSkipped ? (
+              <p className="node-result-empty">This node was skipped by an inactive branch.</p>
+            ) : nodeResult?.outputs?.matches ? (
+              <pre className="node-result-value">{JSON.stringify(nodeResult.outputs.matches, null, 2)}</pre>
+            ) : isFailed ? (
+              <p className="node-result-empty">{execution.error || 'Vector retrieval failed.'}</p>
+            ) : (
+              <p className="node-result-empty">Run the workflow to retrieve matching records.</p>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="node-footer">

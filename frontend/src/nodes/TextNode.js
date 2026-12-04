@@ -45,6 +45,7 @@ export const TextNode = ({ id, data, selected }) => {
   const deleteNode = useStore((state) => state.deleteNode);
   const updateNodeDimensions = useStore((state) => state.updateNodeDimensions);
   const pruneNodeTargetHandles = useStore((state) => state.pruneNodeTargetHandles);
+  const execution = useStore((state) => state.execution);
   const updateNodeInternals = useUpdateNodeInternals();
   const category = NODE_CATEGORIES[schema.category];
   const Icon = schema.icon;
@@ -64,6 +65,11 @@ export const TextNode = ({ id, data, selected }) => {
   }, [data?.text]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const variables = useMemo(() => parseTemplateVariables(text), [text]);
+  const nodeResult = execution.nodeResults?.[id]?.outputs?.text;
+  const isExecuting = execution.activeNodeId === id && (execution.isRunning || execution.isTimeTraveling);
+  const isFailed = execution.failedNodeId === id;
+  const isCompleted = execution.completedNodes?.includes(id);
+  const executionClass = isExecuting ? 'is-executing' : isFailed ? 'is-failed' : isCompleted ? 'is-stabilized' : '';
   const variablePorts = useMemo(
     () => variables.map((name, index) => normalizeVariablePort(name, index, variables.length)),
     [variables]
@@ -97,7 +103,7 @@ export const TextNode = ({ id, data, selected }) => {
 
   return (
     <motion.div
-      className={`workflow-node prompt-template-node living-entity category-data ${selected ? 'is-selected' : ''}`}
+      className={`workflow-node prompt-template-node living-entity category-data ${selected ? 'is-selected' : ''} ${executionClass}`}
       style={{
         '--node-color': schema.color,
         '--category-color': category.color,
@@ -138,6 +144,16 @@ export const TextNode = ({ id, data, selected }) => {
           onResize={handleResize}
           color={schema.color}
         />
+        <div className="node-result" aria-live="polite">
+          <span className="node-result-label">Rendered prompt</span>
+          {isFailed ? (
+            <p className="node-result-empty">{execution.error || 'Template execution failed.'}</p>
+          ) : nodeResult !== undefined ? (
+            <pre className="node-result-value">{String(nodeResult)}</pre>
+          ) : (
+            <p className="node-result-empty">Run the workflow to render this template.</p>
+          )}
+        </div>
       </div>
     </motion.div>
   );

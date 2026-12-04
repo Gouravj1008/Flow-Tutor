@@ -3,6 +3,8 @@ const EXECUTION_PHASES = {
   AWAKENING: 'awakening',
   FLOWING: 'flowing',
   COMPLETE: 'complete',
+  FAILED: 'failed',
+  STOPPED: 'stopped',
 };
 
 const PHASE_DURATIONS = {
@@ -35,6 +37,9 @@ export const createExecutionHistoryEntry = ({
   particles = [],
   status = 'running',
   summary = '',
+  nodeResults = {},
+  error = null,
+  failedNodeId = null,
   timestamp = Date.now(),
 }) => ({
   step,
@@ -46,6 +51,9 @@ export const createExecutionHistoryEntry = ({
   ripples,
   particles,
   status,
+  nodeResults,
+  error,
+  failedNodeId,
   summary: summary || `${labelFromNodeId(activeNodeId)} is ${status}.`,
   timestamp,
 });

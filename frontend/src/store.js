@@ -8,10 +8,10 @@ import {
   MarkerType,
 } from 'reactflow';
 import {
-  simulateExecution,
   EXECUTION_PHASES,
   createExecutionHistoryEntry,
 } from './execution/executionEngine';
+import { executePipeline } from './api/pipelineApi';
 
 const initialNodes = [
   {
@@ -102,6 +102,9 @@ const initialExecution = {
   nodeEffect: null,
   status: 'idle',
   summary: 'Workflow ready.',
+  nodeResults: {},
+  error: null,
+  failedNodeId: null,
   isRunning: false,
   isTimeTraveling: false,
 };
@@ -115,16 +118,24 @@ const createExecutionSnapshot = (entry = {}) => ({
   ripples: entry.ripples ?? [],
   particles: entry.particles ?? [],
   nodeEffect: entry.nodeEffect ?? null,
+  nodeResults: entry.nodeResults ?? {},
+  error: entry.error ?? null,
+  failedNodeId: entry.failedNodeId ?? null,
   status: entry.status ?? 'idle',
   summary: entry.summary ?? 'Workflow ready.',
-  isRunning:
-    entry.phase !== EXECUTION_PHASES.IDLE && entry.phase !== EXECUTION_PHASES.COMPLETE,
+  isRunning: ![
+    EXECUTION_PHASES.IDLE,
+    EXECUTION_PHASES.COMPLETE,
+    EXECUTION_PHASES.FAILED,
+    EXECUTION_PHASES.STOPPED,
+  ].includes(entry.phase),
   isTimeTraveling: Boolean(entry.isTimeTraveling),
   step: typeof entry.step === 'number' ? entry.step : 0,
 });
 
 const invalidateExecutionHistory = (setState) => {
   setState({
+    execution: initialExecution,
     executionHistory: [],
     history: [],
     currentHistoryIndex: -1,
@@ -255,6 +266,9 @@ export const useStore = create((set, get) => ({
       nodeEffect: step.nodeEffect ?? null,
       ripples: step.ripples ?? [],
       particles: step.particles ?? [],
+      nodeResults: step.nodeResults ?? current.execution.nodeResults ?? {},
+      error: step.error ?? null,
+      failedNodeId: step.failedNodeId ?? null,
       status: step.status ?? 'running',
       summary: step.summary ?? 'Step recorded.',
       timestamp: Date.now(),
@@ -275,7 +289,13 @@ export const useStore = create((set, get) => ({
       ...current,
       ...step,
       completedNodes: step.completedNodes ?? [...current.completedNodes],
-      isRunning: step.phase !== EXECUTION_PHASES.IDLE && step.phase !== EXECUTION_PHASES.COMPLETE,
+      nodeResults: step.nodeResults ?? current.nodeResults ?? {},
+      isRunning: ![
+        EXECUTION_PHASES.IDLE,
+        EXECUTION_PHASES.COMPLETE,
+        EXECUTION_PHASES.FAILED,
+        EXECUTION_PHASES.STOPPED,
+      ].includes(step.phase),
       isTimeTraveling: current.isTimeTraveling,
       status: step.status ?? current.status ?? 'running',
       summary: step.summary ?? current.summary ?? 'Workflow running.',
@@ -353,7 +373,10 @@ export const useStore = create((set, get) => ({
     if (get().execution.isRunning || get().nodes.length === 0) return;
 
     executionController?.abort();
-    executionController = new AbortController();
+    const controller = new AbortController();
+    executionController = controller;
+    const nodes = get().nodes;
+    const edges = get().edges;
 
     set({
       executionHistory: [],
@@ -365,51 +388,94 @@ export const useStore = create((set, get) => ({
         ...initialExecution,
         phase: EXECUTION_PHASES.AWAKENING,
         status: 'starting',
-        summary: 'Preparing preview...',
+        summary: 'Validating workflow and contacting the local execution service...',
         isRunning: true,
       },
     });
 
+    get().setExecutionStep({
+      phase: EXECUTION_PHASES.AWAKENING,
+      status: 'starting',
+      summary: 'Validating workflow and contacting the local execution service...',
+    });
+
     try {
-      await simulateExecution({
-        nodes: get().nodes,
-        edges: get().edges,
-        signal: executionController.signal,
-        onStep: (step) => get().setExecutionStep(step),
-        onComplete: () => {
-          const currentExecution = get().execution;
-          const finalExecution = createExecutionSnapshot({
-            ...currentExecution,
-            phase: EXECUTION_PHASES.COMPLETE,
-            status: 'complete',
-            summary: 'Workflow execution completed successfully.',
-            isRunning: false,
-            isTimeTraveling: false,
-          });
-          set({
-            execution: finalExecution,
-            lastLiveExecution: finalExecution,
-            isTimeTraveling: false,
-          });
-        },
+      get().setExecutionStep({
+        phase: EXECUTION_PHASES.FLOWING,
+        status: 'running',
+        summary: 'The backend is executing the workflow and waiting for real node results...',
       });
-    } catch (error) {
-      if (error.name !== 'AbortError') {
-        set({ execution: { ...initialExecution } });
+      const result = await executePipeline({ nodes, edges, signal: controller.signal });
+      const nodeResults = result.node_results || {};
+      const completedNodes = [];
+      let step = get().executionHistory.length;
+
+      for (const nodeId of result.execution_order || []) {
+        completedNodes.push(nodeId);
+        step += 1;
+        get().setExecutionStep({
+          step,
+          phase: EXECUTION_PHASES.FLOWING,
+          activeNodeId: nodeId,
+          activeEdgeId: null,
+          completedNodes,
+          nodeEffect: 'stabilize',
+          ripples: [{ id: `result-${nodeId}-${Date.now()}`, nodeId, type: 'success', createdAt: Date.now() }],
+          nodeResults: Object.fromEntries(
+            completedNodes.map((completedId) => [completedId, nodeResults[completedId]])
+          ),
+          error: null,
+          failedNodeId: null,
+          status: 'success',
+          summary: `${nodeId} returned a real execution result.`,
+        });
       }
+
+      get().setExecutionStep({
+        step: step + 1,
+        phase: EXECUTION_PHASES.COMPLETE,
+        activeNodeId: null,
+        activeEdgeId: null,
+        completedNodes,
+        nodeEffect: null,
+        nodeResults,
+        error: null,
+        failedNodeId: null,
+        status: 'complete',
+        summary: 'Workflow execution completed successfully.',
+      });
+      const finalExecution = createExecutionSnapshot(get().execution);
+      set({ execution: finalExecution, lastLiveExecution: finalExecution, isTimeTraveling: false });
+    } catch (error) {
+      if (error.name === 'AbortError') return;
+      get().setExecutionStep({
+        phase: EXECUTION_PHASES.FAILED,
+        activeNodeId: error.nodeId || null,
+        activeEdgeId: null,
+        nodeEffect: null,
+        status: 'failed',
+        summary: error.message || 'Workflow execution failed.',
+        error: error.message || 'Workflow execution failed.',
+        failedNodeId: error.nodeId || null,
+      });
+    } finally {
+      if (executionController === controller) executionController = null;
     }
   },
 
   stopExecution: () => {
+    if (!get().execution.isRunning) return;
     executionController?.abort();
-    set({
-      execution: { ...initialExecution },
-      executionHistory: [],
-      history: [],
-      currentHistoryIndex: -1,
-      isTimeTraveling: false,
-      lastLiveExecution: initialExecution,
+    executionController = null;
+    get().setExecutionStep({
+      phase: EXECUTION_PHASES.STOPPED,
+      activeNodeId: null,
+      activeEdgeId: null,
+      nodeEffect: null,
+      status: 'stopped',
+      summary: 'Workflow execution stopped.',
     });
+    set({ isTimeTraveling: false });
   },
 
   captureState: () => {
@@ -431,6 +497,8 @@ export const useStore = create((set, get) => ({
   },
 
   clearDashboard: () => {
+    executionController?.abort();
+    executionController = null;
     set({
       nodes: [],
       edges: [],
@@ -445,6 +513,8 @@ export const useStore = create((set, get) => ({
   },
 
   newAutomation: () => {
+    executionController?.abort();
+    executionController = null;
     set({
       nodes: [],
       edges: [],

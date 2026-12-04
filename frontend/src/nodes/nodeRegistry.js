@@ -82,6 +82,7 @@ registerNode({
   outputs: ['value'],
   fields: [
     { name: 'inputName', label: 'Name', defaultValue: (id) => id.replace('input-', 'input_') },
+    { name: 'value', label: 'Text value', type: 'textarea', defaultValue: '' },
     {
       name: 'inputType',
       label: 'Type',
@@ -108,8 +109,13 @@ registerNode({
   description: 'Generates responses from system and prompt context.',
   inputs: ['system', 'prompt'],
   outputs: ['response'],
+  fields: [
+    { name: 'systemPrompt', label: 'System prompt', type: 'textarea', defaultValue: '' },
+    { name: 'temperature', label: 'Temperature', type: 'number', defaultValue: '0.7' },
+    { name: 'maxTokens', label: 'Max tokens', type: 'number', defaultValue: '512' },
+  ],
   badges: ['AI', 'Model'],
-  metadata: { model: 'GPT', latency: '1.2s' },
+  metadata: { model: 'Local Qwen', latency: 'llama.cpp' },
   analytics: { executions: 812, successRate: 96, lastRunStatus: 'Healthy' },
 });
 

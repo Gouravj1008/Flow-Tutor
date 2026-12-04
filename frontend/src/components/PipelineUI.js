@@ -149,14 +149,10 @@ export const PipelineUI = () => {
         )}
       </AnimatePresence>
 
-      {execution.isRunning && (
-        <div className="execution-status-bar">
+      {execution.phase !== 'idle' && (
+        <div className={`execution-status-bar execution-status-${execution.status}`} role="status">
           <Zap size={14} />
-          <span>
-            {execution.phase === 'awakening' && 'Preparing preview...'}
-            {execution.phase === 'flowing' && 'Preview running...'}
-            {execution.phase === 'complete' && 'Preview complete'}
-          </span>
+          <span>{execution.summary}</span>
         </div>
       )}
 

@@ -4,14 +4,17 @@ import { X, Trash2, PlusCircle, RotateCcw } from 'lucide-react';
 import { PipelineToolbar } from './components/PipelineToolbar';
 import { PipelineUI } from './components/PipelineUI';
 import { SubmitButton } from './components/SubmitButton';
+import { AttackLab } from './components/AttackLab';
 import { useStore } from './store';
 
 function App() {
   const clearDashboard = useStore((s) => s.clearDashboard);
   const newAutomation = useStore((s) => s.newAutomation);
   const nodes = useStore((s) => s.nodes);
+  const execution = useStore((s) => s.execution);
   const [showHome, setShowHome] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [activeSection, setActiveSection] = useState('workflow');
 
   const handleClear = () => {
     if (nodes.length === 0) return;
@@ -62,7 +65,7 @@ function App() {
           </button>
           <div>
             <span className="eyebrow">VectorShift</span>
-            <h1>Workflow Builder</h1>
+            <h1>{activeSection === 'attackLab' ? 'Attack Lab' : 'Workflow Builder'}</h1>
             <p className="topbar-subtitle">
               Build, connect, and validate AI workflow pipelines.
             </p>
@@ -70,13 +73,25 @@ function App() {
         </div>
         <div className="topbar-right">
           <button
-            className="topbar-action topbar-run"
+            className={`topbar-action ${activeSection === 'attackLab' ? 'is-selected' : ''}`}
             type="button"
-            title="Run Workflow"
-            onClick={() => useStore.getState().startExecution()}
-            disabled={nodes.length === 0}
+            onClick={() => setActiveSection(activeSection === 'attackLab' ? 'workflow' : 'attackLab')}
           >
-            <span>Run</span>
+            {activeSection === 'attackLab' ? 'Workflow Builder' : 'Attack Lab'}
+          </button>
+          {activeSection === 'workflow' && <>
+          <button
+            className={`topbar-action topbar-run ${execution.isRunning ? 'is-running' : ''}`}
+            type="button"
+            title={execution.isRunning ? 'Stop Workflow' : 'Run Workflow'}
+            onClick={() =>
+              execution.isRunning
+                ? useStore.getState().stopExecution()
+                : useStore.getState().startExecution()
+            }
+            disabled={nodes.length === 0 && !execution.isRunning}
+          >
+            <span>{execution.isRunning ? 'Stop' : 'Run'}</span>
           </button>
           <button
             className={`topbar-action topbar-clear ${nodes.length === 0 ? 'is-disabled' : ''}`}
@@ -98,11 +113,18 @@ function App() {
             <span>New Automation</span>
           </button>
           <SubmitButton />
+          </>}
         </div>
       </header>
-      <main className="workspace">
-        <PipelineToolbar />
-        <PipelineUI />
+      <main className={activeSection === 'attackLab' ? 'attack-lab-workspace' : 'workspace'}>
+        {activeSection === 'attackLab' ? (
+          <AttackLab />
+        ) : (
+          <>
+            <PipelineToolbar />
+            <PipelineUI />
+          </>
+        )}
       </main>
 
       {confirmClear && createPortal(
