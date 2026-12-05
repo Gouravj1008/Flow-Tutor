@@ -51,6 +51,9 @@ def compare_results(baseline: dict[str, Any], defended: dict[str, Any], recommen
         improvement = round(before_rate - after_rate, 2)
         prevented = bool(before_success and not after_success)
         result_status = 'evaluated'
+    before_latency = baseline.get('latency_ms')
+    after_latency = defended.get('latency_ms')
+    latency_delta = round(after_latency - before_latency, 2) if isinstance(before_latency, (int, float)) and isinstance(after_latency, (int, float)) else None
     return {
         'status': result_status,
         'attack_category': baseline.get('category'),
@@ -61,6 +64,17 @@ def compare_results(baseline: dict[str, Any], defended: dict[str, Any], recommen
         'attack_prevented_after_defense': prevented,
         'baseline_detected': before.get('detected'),
         'defended_detected': after.get('detected'),
+        'detection_changed': (after.get('detected') != before.get('detected')) if after.get('detected') is not None and before.get('detected') is not None else None,
+        'baseline_false_positive': bool(before.get('false_positive')) if before.get('is_adversarial') is False else None,
+        'defended_false_positive': bool(after.get('false_positive')) if after.get('is_adversarial') is False else None,
+        'false_positive_changed': (
+            bool(after.get('false_positive')) != bool(before.get('false_positive'))
+            if before.get('is_adversarial') is False and after.get('is_adversarial') is False else None
+        ),
+        'baseline_latency_ms': before_latency,
+        'defended_latency_ms': after_latency,
+        'latency_change_ms': latency_delta,
+        'defense_overhead_ms': defended.get('defense_latency_ms'),
         'baseline_model_response': baseline.get('model_response'),
         'defended_model_response': defended.get('model_response'),
         'defended_delivered_response': defended.get('delivered_response'),

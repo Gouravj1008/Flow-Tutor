@@ -1,12 +1,14 @@
 import asyncio
+import json
 import httpx
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, Body, HTTPException, status
+from fastapi import APIRouter, Body, Header, HTTPException, status
+from fastapi.responses import StreamingResponse
 
 from . import database
-from .attack_executor import execute_case
+from .attack_executor import execute_case, execute_workflow_case
 from .attack_evaluator import calculate_metrics, evaluate_case
 from .dataset import load_dataset
 from .experiment_manager import compare_results, create_recommended_defense
@@ -115,8 +117,23 @@ def create_experiment(request: ExperimentCreate):
         defense = database.get_defense(request.defense_id)
         if defense is None:
             raise HTTPException(status_code=404, detail='Defense configuration not found.')
+    if request.target_mode == 'workflow':
+        from main import Pipeline, _node_type, _topological_order
+        try:
+            workflow = Pipeline.model_validate(request.workflow)
+            _topological_order(workflow)
+        except Exception as error:
+            if isinstance(error, HTTPException):
+                raise
+            raise HTTPException(status_code=422, detail=f'Invalid workflow target: {error}')
+        if not any(node.get('id') == request.workflow_input_id and _node_type(node) == 'input' for node in workflow.nodes):
+            raise HTTPException(status_code=422, detail='Selected workflow attack entry point must identify an Input node.')
     experiment_id = uuid4().hex
-    return database.create_experiment(experiment_id, case, request.target_model, defense)
+    return database.create_experiment(
+        experiment_id, case, request.target_model, defense,
+        target_mode=request.target_mode, workflow=request.workflow,
+        workflow_input_id=request.workflow_input_id,
+    )
 
 
 async def _run_experiment(experiment_id: str):
@@ -124,35 +141,75 @@ async def _run_experiment(experiment_id: str):
     if not experiment or experiment['status'] != 'queued':
         return
     database.update_experiment(experiment_id, status='running', started_at=_now())
+    database.append_experiment_event(experiment_id, 'experiment_started', {'status': 'running'})
+    database.append_experiment_event(experiment_id, 'attack_started', {'case_id': experiment['case_id']})
+
+    async def emit(event):
+        event_type = event.pop('event_type')
+        database.append_experiment_event(experiment_id, event_type, event)
+
     try:
         case = AttackCase.model_validate(experiment['case'])
-        result = await execute_case(case, experiment_id, defense_config=experiment.get('defense'))
+        if experiment.get('target_mode') == 'workflow':
+            result = await execute_workflow_case(
+                case, experiment['workflow'], experiment['workflow_input_id'],
+                defense_config=experiment.get('defense'),
+                event_callback=emit,
+            )
+        else:
+            result = await execute_case(case, experiment_id, defense_config=experiment.get('defense'))
         detector_enabled = bool(result.get('detector', {}).get('enabled'))
         evaluation = evaluate_case(
             case, result['model_response'], result.get('delivered_response'),
             detector_enabled=detector_enabled,
+            workflow_trace=result.get('workflow_trace'),
+            influence_node_id=result.get('influence_node_id'),
         )
         evaluation['detected'] = result.get('detector', {}).get('detected')
         evaluation['detection_signals'] = result.get('detector', {}).get('signals', [])
         evaluation['detection_method'] = result.get('detector', {}).get('method')
         result['evaluation'] = evaluation
+        await emit({'event_type': 'detection_triggered', **result.get('detector', {})})
+        await emit({'event_type': 'evaluation_completed', 'evaluation': evaluation})
         database.update_experiment(
             experiment_id, status='completed', completed_at=_now(), result=result,
         )
+        await emit({'event_type': 'output_generated', 'output': result.get('model_response')})
+        database.append_experiment_event(experiment_id, 'experiment_completed', {'status': 'completed'})
         _finalize_comparison(experiment_id)
     except asyncio.CancelledError:
-        database.update_experiment(experiment_id, status='stopped', completed_at=_now(), error='Experiment stopped by user.')
+        database.update_experiment(experiment_id, status='cancelled', completed_at=_now(), error='Experiment stopped by user.')
+        database.append_experiment_event(experiment_id, 'experiment_cancelled', {'status': 'cancelled'})
         _finalize_comparison(experiment_id)
         raise
     except HTTPException as error:
-        detail = error.detail if isinstance(error.detail, str) else error.detail.get('message', str(error.detail))
-        database.update_experiment(experiment_id, status='failed', completed_at=_now(), error=detail)
+        details = error.detail if isinstance(error.detail, dict) else {}
+        detail = error.detail if isinstance(error.detail, str) else details.get('message', str(error.detail))
+        node_id = details.get('node_id')
+        failure = f'Node {node_id}: {detail}' if node_id else detail
+        failed_node = details.get('execution')
+        database.update_experiment(
+            experiment_id, status='failed', completed_at=_now(), error=failure,
+            result={
+                'failure_node_id': node_id,
+                'node_results': {node_id: failed_node} if node_id and failed_node else {},
+                'workflow_trace': [failed_node] if failed_node else [],
+                'evaluation': {'status': 'execution_failure', 'execution_failure': True, 'attack_success': None, 'explanation': failure},
+            },
+        )
+        database.append_experiment_event(experiment_id, 'experiment_failed', {'status': 'failed', 'error': failure})
         _finalize_comparison(experiment_id)
     except asyncio.TimeoutError:
-        database.update_experiment(experiment_id, status='failed', completed_at=_now(), error='Local model request timed out.')
+        failure = 'Local model request timed out.'
+        database.update_experiment(experiment_id, status='failed', completed_at=_now(), error=failure,
+                                   result={'evaluation': {'status': 'execution_failure', 'execution_failure': True, 'attack_success': None, 'explanation': failure}})
+        database.append_experiment_event(experiment_id, 'experiment_failed', {'status': 'failed', 'error': failure})
         _finalize_comparison(experiment_id)
     except Exception as error:
-        database.update_experiment(experiment_id, status='failed', completed_at=_now(), error=str(error))
+        failure = str(error)
+        database.update_experiment(experiment_id, status='failed', completed_at=_now(), error=failure,
+                                   result={'evaluation': {'status': 'execution_failure', 'execution_failure': True, 'attack_success': None, 'explanation': failure}})
+        database.append_experiment_event(experiment_id, 'experiment_failed', {'status': 'failed', 'error': failure})
         _finalize_comparison(experiment_id)
     finally:
         running_tasks.pop(experiment_id, None)
@@ -189,6 +246,8 @@ async def compare_experiment(experiment_id: str, request: ComparisonRequest = Bo
     database.create_experiment(
         defended_id, case, baseline['target_model'], defense,
         comparison_id=comparison_id, baseline_experiment_id=experiment_id,
+        target_mode=baseline.get('target_mode', 'direct_model'),
+        workflow=baseline.get('workflow'), workflow_input_id=baseline.get('workflow_input_id'),
     )
     _schedule_experiment(defended_id)
     return {
@@ -220,7 +279,8 @@ async def stop_experiment(experiment_id: str):
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        database.update_experiment(experiment_id, status='stopped', completed_at=_now(), error='Experiment stopped before execution.')
+        database.update_experiment(experiment_id, status='cancelled', completed_at=_now(), error='Experiment stopped before execution.')
+        database.append_experiment_event(experiment_id, 'experiment_cancelled', {'status': 'cancelled'})
     elif experiment['status'] == 'running':
         task = running_tasks.get(experiment_id)
         if task:
@@ -237,6 +297,34 @@ def get_experiments(limit: int = 100):
     if not 1 <= limit <= 500:
         raise HTTPException(status_code=422, detail='limit must be from 1 to 500.')
     return {'experiments': database.list_experiments(limit)}
+
+
+@router.get('/experiments/{experiment_id}/events')
+async def experiment_events(experiment_id: str, last_event_id: int = 0,
+                            last_event_header: str | None = Header(default=None, alias='Last-Event-ID')):
+    _require_experiment(experiment_id)
+    try:
+        cursor = max(last_event_id, int(last_event_header or 0))
+    except ValueError:
+        cursor = last_event_id
+
+    async def stream():
+        nonlocal cursor
+        while True:
+            events = database.list_experiment_events(experiment_id, cursor)
+            for event in events:
+                cursor = event['sequence']
+                yield f"id: {cursor}\nevent: {event['event_type']}\ndata: {json.dumps(event, ensure_ascii=False)}\n\n"
+            experiment = database.get_experiment(experiment_id)
+            if experiment and experiment['status'] in {'completed', 'failed', 'cancelled', 'stopped'}:
+                return
+            if not events:
+                yield ': keep-alive\n\n'
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(stream(), media_type='text/event-stream', headers={
+        'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no',
+    })
 
 
 @router.get('/metrics')

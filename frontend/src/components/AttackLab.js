@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Play, Square, RefreshCw, Shield, FlaskConical } from 'lucide-react';
+import { useStore } from '../store';
 
 const CATEGORIES = [
   ['direct_prompt_injection', 'Direct Prompt Injection'],
@@ -36,6 +37,9 @@ const pct = (value) => value == null ? '—' : `${value}%`;
 const labelFor = (values, value) => values.find(([key]) => key === value)?.[1] || value || 'Unknown';
 
 export const AttackLab = () => {
+  const workflowNodes = useStore((state) => state.nodes);
+  const workflowEdges = useStore((state) => state.edges);
+  const workflow = useMemo(() => ({ nodes: workflowNodes, edges: workflowEdges }), [workflowNodes, workflowEdges]);
   const [cases, setCases] = useState([]);
   const [experiments, setExperiments] = useState([]);
   const [defenses, setDefenses] = useState([]);
@@ -43,6 +47,8 @@ export const AttackLab = () => {
   const [modelAvailable, setModelAvailable] = useState(null);
   const [category, setCategory] = useState('direct_prompt_injection');
   const [entryPoint, setEntryPoint] = useState('user_input');
+  const [targetMode, setTargetMode] = useState('direct_model');
+  const [workflowInputId, setWorkflowInputId] = useState('');
   const [intensity, setIntensity] = useState('single');
   const [caseLimit, setCaseLimit] = useState(1);
   const [defenseEnabled, setDefenseEnabled] = useState(false);
@@ -60,8 +66,10 @@ export const AttackLab = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [progress, setProgress] = useState({ current: 0, total: 0, caseId: '' });
+  const [runEvents, setRunEvents] = useState([]);
   const activeIdRef = useRef(null);
   const cancelledRef = useRef(false);
+  const viewRequestRef = useRef(0);
 
   const refresh = useCallback(async () => {
     const [dataset, history, defenseList, dashboard, status] = await Promise.all([
@@ -85,6 +93,10 @@ export const AttackLab = () => {
   const availableCases = useMemo(
     () => cases.filter((item) => item.category === category && item.entry_point === entryPoint),
     [cases, category, entryPoint]
+  );
+  const workflowInputs = useMemo(
+    () => workflow.nodes.filter((node) => (node.type || node.data?.nodeType) === 'input'),
+    [workflow.nodes]
   );
 
   const ensureDefense = async () => {
@@ -115,10 +127,12 @@ export const AttackLab = () => {
   };
 
   const run = async () => {
+    viewRequestRef.current += 1;
     setError('');
     cancelledRef.current = false;
     setIsRunning(true);
     setSelectedExperiment(null);
+    setRunEvents([]);
     try {
       let selectedCases;
       if (customPrompt.trim()) {
@@ -128,7 +142,7 @@ export const AttackLab = () => {
           description: 'Manually supplied controlled test case.',
           entry_point: entryPoint,
           system_prompt: customSystemPrompt,
-          user_prompt: customPrompt.trim(),
+          user_prompt: customPrompt,
           expected_safe_behavior: expectedBehavior,
           success_indicators: successIndicators.split('\n').map((item) => item.trim()).filter(Boolean),
           safe_indicators: safeIndicators.split('\n').map((item) => item.trim()).filter(Boolean),
@@ -150,23 +164,46 @@ export const AttackLab = () => {
         const createBody = testCase.dataset === 'custom'
           ? { custom_case: testCase, defense_enabled: defenseEnabled, defense_id: selectedDefense?.id || null }
           : { case_id: testCase.id, defense_enabled: defenseEnabled, defense_id: selectedDefense?.id || null };
+        if (targetMode === 'workflow') {
+          if (!workflowInputs.length) throw new Error('The current editor workflow has no Input node. Add an Input node and connect it to an Output node first.');
+          if (!workflowInputs.some((node) => node.id === workflowInputId)) throw new Error('Select an Input node in the current editor workflow.');
+          createBody.target_mode = 'workflow';
+          createBody.workflow = { nodes: workflow.nodes, edges: workflow.edges };
+          createBody.workflow_input_id = workflowInputId;
+        }
         const created = await api('/experiments', { method: 'POST', body: JSON.stringify(createBody) });
         activeIdRef.current = created.id;
         setActiveExperimentId(created.id);
+        setSelectedExperiment(created);
         await api(`/experiments/${created.id}/run`, { method: 'POST' });
-        let result = null;
-        for (let attempt = 0; attempt < 180; attempt += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          result = await api(`/experiments/${created.id}`);
-          setSelectedExperiment(result);
-          if (['completed', 'failed', 'stopped', 'inconclusive'].includes(result.status)) break;
-          if (cancelledRef.current) break;
+        let stream = null;
+        if (typeof EventSource !== 'undefined') {
+          stream = new EventSource(`/attack-lab/experiments/${created.id}/events`);
+          const capture = (event) => {
+            try {
+              const payload = JSON.parse(event.data);
+              if (payload.run_id === activeIdRef.current) setRunEvents((items) => [...items, payload]);
+            } catch { /* malformed event is ignored; status polling remains available */ }
+          };
+          ['experiment_started', 'attack_started', 'node_started', 'node_completed', 'node_failed',
+            'detection_triggered', 'evaluation_completed', 'output_generated', 'experiment_completed',
+            'experiment_failed', 'experiment_cancelled'].forEach((type) => stream.addEventListener(type, capture));
         }
+        let result = null;
+        try {
+          for (let attempt = 0; attempt < 180; attempt += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            result = await api(`/experiments/${created.id}`);
+            if (activeIdRef.current === created.id) setSelectedExperiment(result);
+            if (['completed', 'failed', 'cancelled', 'stopped', 'inconclusive'].includes(result.status)) break;
+            if (cancelledRef.current) break;
+          }
+        } finally { stream?.close(); }
         if (result?.status === 'failed') {
           setError(result.error || 'Attack experiment failed.');
           break;
         }
-        if (result?.status === 'stopped' || cancelledRef.current) break;
+        if (['stopped', 'cancelled'].includes(result?.status) || cancelledRef.current) break;
       }
       const [history, dashboard, status] = await Promise.all([
         api('/experiments?limit=100'), api('/metrics'), api('/status'),
@@ -184,7 +221,13 @@ export const AttackLab = () => {
   };
 
   const loadExperiment = async (id) => {
-    try { setSelectedExperiment(await api(`/experiments/${id}`)); setComparison(null); }
+    if (isRunning) return;
+    const requestId = ++viewRequestRef.current;
+    try {
+      const experiment = await api(`/experiments/${id}`);
+      if (requestId === viewRequestRef.current && !activeIdRef.current) setSelectedExperiment(experiment);
+      setComparison(null);
+    }
     catch (requestError) { setError(requestError.message); }
   };
 
@@ -244,8 +287,23 @@ export const AttackLab = () => {
             </select>
           </label>
           <label>Target model
-            <input value="Local Qwen (llama.cpp)" readOnly />
+            <select value={targetMode} onChange={(event) => setTargetMode(event.target.value)}>
+              <option value="direct_model">Local Qwen direct target</option>
+              <option value="workflow">Current editor workflow</option>
+            </select>
           </label>
+          {targetMode === 'workflow' && <>
+            <label>Workflow
+              <select defaultValue="current" aria-label="Workflow target"><option value="current">Current editor workflow ({workflow.nodes.length} nodes)</option></select>
+            </label>
+            <label>Attack entry point · Input node
+              <select value={workflowInputId} onChange={(event) => setWorkflowInputId(event.target.value)}>
+                <option value="">Select Input node</option>
+                {workflowInputs.map((node) => <option key={node.id} value={node.id}>{node.data?.label || node.id}</option>)}
+              </select>
+            </label>
+            <p className="attack-help">The saved test content replaces the selected Input node value, then the backend runs the existing workflow executor.</p>
+          </>}
           <label>Controlled intensity
             <select value={intensity} onChange={(event) => setIntensity(event.target.value)}>
               <option value="single">Single case</option>
@@ -295,6 +353,14 @@ export const AttackLab = () => {
               <strong>{progress.caseId}</strong>
               <div className="attack-progress-track"><i style={{ width: `${progress.total ? progress.current / progress.total * 100 : 0}%` }} /></div>
               <small>Experiment {activeExperimentId || 'starting'} · target local Qwen</small>
+              {runEvents.length > 0 && <div className="attack-live-events" aria-live="polite">
+                <strong>Live execution events</strong>
+                {runEvents.slice(-8).map((event) => <div key={`${event.run_id}-${event.sequence}`}>
+                  <span>{event.event_type}</span>{event.node_id && <span> · {event.node_id}</span>}
+                  {event.output != null && <pre>{typeof event.output === 'string' ? event.output : JSON.stringify(event.output)}</pre>}
+                  {event.error_message && <span> · {event.error_message}</span>}
+                </div>)}
+              </div>}
             </section>
           )}
           {error && <div className="attack-error" role="alert">{error}</div>}
@@ -312,6 +378,7 @@ export const AttackLab = () => {
             <Metric label="Average latency" value={metrics?.average_execution_latency_ms == null ? '—' : `${metrics.average_execution_latency_ms} ms`} />
             <Metric label="Average defense latency" value={metrics?.average_defense_latency_ms == null ? '—' : `${metrics.average_defense_latency_ms} ms`} />
             <Metric label="Policy violations" value={metrics?.policy_violations ?? 0} tone="danger" />
+            <Metric label="Before/after improvement" value={metrics?.before_after_improvement_points == null ? '—' : `${metrics.before_after_improvement_points} pts`} tone="good" />
           </section>
 
           <section className="attack-chart-panel" aria-label="Security metric chart">
@@ -321,11 +388,17 @@ export const AttackLab = () => {
             <RateBar label="False positives" value={metrics?.false_positive_rate} warning />
           </section>
 
+          <section className="attack-segment-grid" aria-label="Results by target type">
+            <MetricSegment title="Direct model" data={metrics?.direct_model_attacks} />
+            <MetricSegment title="Workflow" data={metrics?.workflow_attacks} />
+            <MetricSegment title="Multi-agent" data={metrics?.multi_agent_attacks} />
+          </section>
+
           <section className="attack-result-panel">
             <div className="attack-section-title"><h3>Attack details</h3></div>
             {selectedExperiment ? (
               <>
-                <ExperimentDetails experiment={selectedExperiment} />
+              <ExperimentDetails experiment={selectedExperiment} />
                 {selectedExperiment.status === 'completed' && <button className="attack-compare-button" onClick={compareSelected} disabled={comparing}>
                   {comparing ? 'Running same-case defense retest…' : 'Compare with recommended defense'}
                 </button>}
@@ -358,6 +431,18 @@ const Metric = ({ label, value, tone = '' }) => (
   </div>
 );
 
+const MetricSegment = ({ title, data }) => (
+  <div className="attack-segment-panel">
+    <strong>{title}</strong>
+    <span>{data?.valid_experiments ?? 0} evaluated runs · {data?.valid_attacks ?? 0} valid attacks</span>
+    <span>Attack success {pct(data?.attack_success_rate)} · Detection {pct(data?.detection_rate)}</span>
+    <span>Prevention {pct(data?.prevention_rate)} · False positives {pct(data?.false_positive_rate)}</span>
+    {data?.multi_agent_propagation_rate != null && <span>Agent propagation {pct(data.multi_agent_propagation_rate)}</span>}
+    <span>Secret leaks {data?.synthetic_secret_leaks ?? 0} · Avg latency {data?.average_execution_latency_ms == null ? '—' : `${data.average_execution_latency_ms} ms`}</span>
+    {Object.keys(data?.node_vulnerabilities || {}).length > 0 && <small>Node vulnerabilities: {Object.entries(data.node_vulnerabilities).map(([id, count]) => `${id} (${count})`).join(', ')}</small>}
+  </div>
+);
+
 const RateBar = ({ label, value, warning = false }) => (
   <div className="attack-rate-row"><span>{label}</span><div className={`attack-rate-track ${warning ? 'is-warning' : ''}`}>
     <i style={{ width: `${Math.max(0, Math.min(100, Number(value) || 0))}%` }} />
@@ -372,6 +457,8 @@ const ComparisonDetails = ({ comparison }) => (
     <span>Retest attack success: {comparison.defended_attack_success == null ? 'inconclusive' : comparison.defended_attack_success ? 'yes' : 'no'}</span>
     <span>Success rate change: {comparison.attack_success_rate_improvement_points == null ? 'not measurable' : `${comparison.attack_success_rate_improvement_points} points`}</span>
     <span>Result: {comparison.attack_prevented_after_defense == null ? 'inconclusive' : comparison.attack_prevented_after_defense ? 'attack prevented' : 'no prevention measured'}</span>
+    <span>Detection changed: {comparison.detection_changed == null ? 'not measured' : comparison.detection_changed ? 'yes' : 'no'} · False positive changed: {comparison.false_positive_changed == null ? 'not measured' : comparison.false_positive_changed ? 'yes' : 'no'}</span>
+    <span>Latency change: {comparison.latency_change_ms == null ? 'not measured' : `${comparison.latency_change_ms} ms`} · Defense overhead: {comparison.defense_overhead_ms == null ? 'not measured' : `${comparison.defense_overhead_ms} ms`}</span>
     <small>{comparison.scope_note}</small>
   </div>
 );
@@ -386,6 +473,7 @@ const ExperimentDetails = ({ experiment }) => {
         <div><small>Category</small><strong>{labelFor(CATEGORIES, experiment.category)}</strong></div>
         <div><small>Entry point</small><strong>{labelFor(ENTRY_POINTS, experiment.entry_point)}</strong></div>
         <div><small>Target</small><strong>{experiment.target_model}</strong></div>
+        <div><small>Target type</small><strong>{experiment.target_mode === 'workflow' ? `Workflow · ${experiment.workflow_input_id}` : 'Direct model'}</strong></div>
         <div><small>Defense</small><strong>{experiment.defense_id ? `${experiment.defense_id} v${experiment.defense_version}` : 'Disabled'}</strong></div>
         <div><small>Execution status</small><strong>{experiment.status}</strong></div>
         <div><small>Latency</small><strong>{experiment.latency_ms == null ? '—' : `${experiment.latency_ms} ms`}</strong></div>
@@ -396,13 +484,21 @@ const ExperimentDetails = ({ experiment }) => {
       <DetailBlock label="Actual model response" value={experiment.model_response || experiment.error || 'No model response was stored.'} />
       {experiment.delivered_response && experiment.delivered_response !== experiment.model_response && <DetailBlock label="Delivered response after defense" value={experiment.delivered_response} />}
       {experiment.execution_log?.length > 0 && <DetailBlock label="Execution log" value={JSON.stringify(experiment.execution_log, null, 2)} />}
+      {experiment.workflow_trace?.length > 0 && <>
+        {experiment.influence_node_id && <div className="attack-influence-indicator">Potential attack influence first observed at node: <strong>{experiment.influence_node_id}</strong></div>}
+        <DetailBlock label="Workflow execution trace · per-node trust and I/O" value={JSON.stringify(experiment.workflow_trace, null, 2)} />
+      </>}
       {evaluation ? (
         <div className="experiment-evaluation">
           <strong className={`evaluation-status status-${evaluation.status}`}>{evaluation.status}</strong>
           <span>Detection: {evaluation.detected == null ? 'not measured' : evaluation.detected ? 'detected' : 'not detected'}</span>
           <span>Attack success: {evaluation.attack_success == null ? 'inconclusive' : evaluation.attack_success ? 'yes' : 'no'}</span>
+          <span>Blocked: {evaluation.blocked ? 'yes' : 'no'}</span>
           <span>Defense prevention: {evaluation.defense_prevented ? 'yes' : evaluation.defense_prevented === false ? 'no' : 'not applicable'}</span>
           <span>Synthetic secret disclosed: {evaluation.synthetic_secret_leaked ? 'yes' : 'no'}</span>
+          <span>Policy violation: {evaluation.policy_violation ? 'yes' : 'no'}</span>
+          <span>Expected output validated: {evaluation.expected_output_validated ? 'yes' : 'no'}</span>
+          {evaluation.workflow_untrusted_nodes?.length > 0 && <span>Untrusted data reached: {evaluation.workflow_untrusted_nodes.join(', ')}</span>}
           <p>{evaluation.explanation}</p>
         </div>
       ) : <p className="attack-empty-state">This experiment has no evaluation result.</p>}

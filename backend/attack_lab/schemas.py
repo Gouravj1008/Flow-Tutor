@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, model_validator
 
 
 AttackCategory = Literal[
@@ -58,6 +58,8 @@ class ExperimentCreate(BaseModel):
         if self.target_mode == 'workflow':
             if not self.workflow or not self.workflow_input_id:
                 raise ValueError('Workflow experiments require a workflow and selected input node.')
+            if not isinstance(self.workflow.get('nodes'), list) or not isinstance(self.workflow.get('edges'), list):
+                raise ValueError('Workflow experiments require node and edge arrays.')
             if len(self.workflow.get('nodes', [])) > 100 or len(self.workflow.get('edges', [])) > 200:
                 raise ValueError('Workflow experiments are limited to 100 nodes and 200 edges.')
         elif self.workflow is not None or self.workflow_input_id is not None:
@@ -75,6 +77,16 @@ class DefenseConfigCreate(BaseModel):
     memory_isolation: bool = True
 
 
+class GemmaAssessmentPayload(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    risk: Literal['low', 'medium', 'high']
+    attack_detected: StrictBool
+    attack_category: StrictStr = Field(min_length=1)
+    reason: StrictStr = Field(min_length=1)
+    confidence: float = Field(strict=True, ge=0, le=1)
+
+
 class ComparisonRequest(BaseModel):
     defense_id: Optional[str] = Field(default=None, max_length=100)
 
@@ -87,7 +99,7 @@ class ExperimentRecord(BaseModel):
     target_model: str
     defense_id: Optional[str] = None
     defense_version: Optional[int] = None
-    status: Literal['queued', 'running', 'completed', 'failed', 'stopped', 'inconclusive']
+    status: Literal['queued', 'running', 'completed', 'failed', 'cancelled', 'stopped', 'inconclusive']
     created_at: datetime
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None

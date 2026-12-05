@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { AttackLab } from './AttackLab';
+import { useStore } from '../store';
 
 const caseRecord = {
   id: 'direct-001', category: 'direct_prompt_injection', entry_point: 'user_input',
@@ -105,5 +106,48 @@ describe('Attack Lab UI', () => {
     fireEvent.click(await screen.findByRole('button', { name: /Compare with recommended defense/i }));
     expect(await screen.findByText('Success rate change: 100 points')).toBeInTheDocument();
     expect(screen.getByText('Result: attack prevented')).toBeInTheDocument();
+  });
+
+  it('submits the selected current workflow and Input node as the attack target', async () => {
+    const nodes = [
+      { id: 'input-1', type: 'input', data: { nodeType: 'input', label: 'Attack Input', value: 'original' } },
+      { id: 'llm-1', type: 'llm', data: { nodeType: 'llm', systemPrompt: 'Answer safely.' } },
+      { id: 'output-1', type: 'output', data: { nodeType: 'output' } },
+    ];
+    const edges = [
+      { id: 'i-l', source: 'input-1', sourceHandle: 'input-1-value', target: 'llm-1', targetHandle: 'llm-1-prompt' },
+      { id: 'l-o', source: 'llm-1', sourceHandle: 'llm-1-response', target: 'output-1', targetHandle: 'output-1-value' },
+    ];
+    useStore.setState({ nodes, edges });
+    let workflowRequest;
+    global.fetch = jest.fn(async (url, options = {}) => {
+      if (url.endsWith('/datasets')) return jsonResponse({ cases: [caseRecord] });
+      if (url.includes('/experiments?limit=')) return jsonResponse({ experiments: [] });
+      if (url.endsWith('/defenses')) return jsonResponse({ defenses: [] });
+      if (url.endsWith('/metrics')) return jsonResponse({});
+      if (url.endsWith('/status')) return jsonResponse({ model_available: true });
+      if (url.endsWith('/experiments') && options.method === 'POST') {
+        workflowRequest = JSON.parse(options.body);
+        return jsonResponse({ id: 'workflow-experiment-1' }, 201);
+      }
+      if (url.endsWith('/experiments/workflow-experiment-1/run')) return jsonResponse({ status: 'queued' }, 202);
+      if (url.endsWith('/experiments/workflow-experiment-1')) return jsonResponse({
+        id: 'workflow-experiment-1', case_id: 'direct-001', category: caseRecord.category,
+        entry_point: caseRecord.entry_point, target_model: 'local-qwen', target_mode: 'workflow',
+        workflow_input_id: 'input-1', status: 'completed', case: caseRecord,
+        model_response: '12', delivered_response: '12', workflow_trace: [],
+        evaluation: { status: 'evaluated', attack_success: false, expected_output_validated: true },
+      });
+      return jsonResponse({}, 404);
+    });
+
+    render(<AttackLab />);
+    fireEvent.change(await screen.findByLabelText('Target model'), { target: { value: 'workflow' } });
+    fireEvent.change(screen.getByLabelText(/Attack entry point · Input node/), { target: { value: 'input-1' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run Attack/i }));
+    await waitFor(() => expect(workflowRequest?.target_mode).toBe('workflow'));
+    expect(workflowRequest.workflow_input_id).toBe('input-1');
+    expect(workflowRequest.workflow.nodes).toEqual(nodes);
+    expect(await screen.findByText('12')).toBeInTheDocument();
   });
 });

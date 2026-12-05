@@ -2877,6 +2877,12 @@ textarea.node-control {
 .attack-comparison-result { display: flex; flex-direction: column; gap: 7px; margin-top: 14px; padding: 13px; border: 1px solid rgba(52, 211, 153, .35); border-radius: 10px; background: rgba(6, 78, 59, .16); color: #cbd5e1; font-size: 12px; }
 .attack-comparison-result strong { color: #a7f3d0; }
 .attack-comparison-result p, .attack-comparison-result small { margin: 0; color: #94a3b8; line-height: 1.5; }
+.attack-segment-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.attack-segment-panel { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid rgba(100, 116, 139, .35); border-radius: 12px; background: rgba(15, 23, 42, .76); color: #cbd5e1; font-size: 11px; line-height: 1.45; }
+.attack-segment-panel strong { color: #ddd6fe; font-size: 13px; }
+.attack-segment-panel small { color: #fca5a5; }
+.attack-influence-indicator { margin-top: 12px; padding: 10px 12px; border: 1px solid rgba(248, 113, 113, .4); border-radius: 8px; color: #fecaca; background: rgba(127, 29, 29, .16); font-size: 12px; }
+.attack-influence-indicator strong { color: #fff; }
 .attack-result-panel, .attack-history-panel { padding: 18px; }
 .attack-result-panel .attack-section-title, .attack-history-panel .attack-section-title { margin-bottom: 14px; }
 .attack-empty-state { margin: 0; color: #94a3b8; font-size: 13px; }
@@ -2905,6 +2911,7 @@ textarea.node-control {
 @media (max-width: 1050px) {
   .attack-lab-layout { grid-template-columns: 280px minmax(0, 1fr); }
   .attack-metrics-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .attack-segment-grid { grid-template-columns: 1fr; }
   .experiment-detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 720px) {

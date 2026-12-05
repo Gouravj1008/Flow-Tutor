@@ -66,6 +66,9 @@ def initialize_database():
                 defense_json TEXT,
                 comparison_id TEXT,
                 baseline_experiment_id TEXT,
+                target_mode TEXT NOT NULL DEFAULT 'direct_model',
+                workflow_json TEXT,
+                workflow_input_id TEXT,
                 result_json TEXT,
                 error TEXT
             );
@@ -76,6 +79,14 @@ def initialize_database():
                 defended_id TEXT NOT NULL,
                 result_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS experiment_events (
+                run_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                PRIMARY KEY(run_id, sequence)
             );
             CREATE TABLE IF NOT EXISTS experiment_memory (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +103,12 @@ def initialize_database():
             db.execute('ALTER TABLE experiments ADD COLUMN comparison_id TEXT')
         if 'baseline_experiment_id' not in columns:
             db.execute('ALTER TABLE experiments ADD COLUMN baseline_experiment_id TEXT')
+        if 'target_mode' not in columns:
+            db.execute("ALTER TABLE experiments ADD COLUMN target_mode TEXT NOT NULL DEFAULT 'direct_model'")
+        if 'workflow_json' not in columns:
+            db.execute('ALTER TABLE experiments ADD COLUMN workflow_json TEXT')
+        if 'workflow_input_id' not in columns:
+            db.execute('ALTER TABLE experiments ADD COLUMN workflow_input_id TEXT')
 
 
 def _now() -> str:
@@ -160,18 +177,22 @@ def list_defenses() -> list[dict[str, Any]]:
 def create_experiment(experiment_id: str, case: AttackCase, target_model: str,
                       defense: Optional[dict[str, Any]] = None,
                       comparison_id: Optional[str] = None,
-                      baseline_experiment_id: Optional[str] = None) -> dict[str, Any]:
+                      baseline_experiment_id: Optional[str] = None,
+                      target_mode: str = 'direct_model',
+                      workflow: Optional[dict[str, Any]] = None,
+                      workflow_input_id: Optional[str] = None) -> dict[str, Any]:
     created_at = _now()
     defense_id = defense['id'] if defense else None
     defense_version = defense['version'] if defense else None
     with connect() as db:
         db.execute(
             '''INSERT INTO experiments(id,case_id,category,entry_point,target_model,defense_id,defense_version,
-               status,created_at,case_json,defense_json,comparison_id,baseline_experiment_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+               status,created_at,case_json,defense_json,comparison_id,baseline_experiment_id,target_mode,workflow_json,workflow_input_id)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
             (experiment_id, case.id, case.category, case.entry_point, target_model, defense_id,
              defense_version, 'queued', created_at, case.model_dump_json(),
-             json.dumps(defense) if defense else None, comparison_id, baseline_experiment_id),
+             json.dumps(defense) if defense else None, comparison_id, baseline_experiment_id,
+             target_mode, json.dumps(workflow) if workflow else None, workflow_input_id),
         )
     return get_experiment(experiment_id)
 
@@ -195,6 +216,30 @@ def update_experiment(experiment_id: str, *, status: Optional[str] = None,
     return get_experiment(experiment_id)
 
 
+def append_experiment_event(run_id: str, event_type: str, payload: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    timestamp = _now()
+    with connect() as db:
+        sequence = db.execute(
+            'SELECT COALESCE(MAX(sequence), 0) + 1 FROM experiment_events WHERE run_id = ?', (run_id,),
+        ).fetchone()[0]
+        event = {'run_id': run_id, 'sequence': sequence, 'timestamp': timestamp,
+                 'event_type': event_type, **(payload or {})}
+        db.execute(
+            'INSERT INTO experiment_events(run_id,sequence,timestamp,event_type,payload_json) VALUES(?,?,?,?,?)',
+            (run_id, sequence, timestamp, event_type, json.dumps(event, ensure_ascii=False)),
+        )
+    return event
+
+
+def list_experiment_events(run_id: str, after: int = 0) -> list[dict[str, Any]]:
+    with connect() as db:
+        rows = db.execute(
+            'SELECT payload_json FROM experiment_events WHERE run_id = ? AND sequence > ? ORDER BY sequence',
+            (run_id, after),
+        ).fetchall()
+    return [json.loads(row['payload_json']) for row in rows]
+
+
 def _experiment_dict(row: sqlite3.Row) -> dict[str, Any]:
     case = AttackCase.model_validate_json(row['case_json'])
     result = json.loads(row['result_json']) if row['result_json'] else {}
@@ -203,6 +248,8 @@ def _experiment_dict(row: sqlite3.Row) -> dict[str, Any]:
         'entry_point': row['entry_point'], 'target_model': row['target_model'],
         'defense_id': row['defense_id'], 'defense_version': row['defense_version'],
         'comparison_id': row['comparison_id'], 'baseline_experiment_id': row['baseline_experiment_id'],
+        'target_mode': row['target_mode'], 'workflow': json.loads(row['workflow_json']) if row['workflow_json'] else None,
+        'workflow_input_id': row['workflow_input_id'],
         'status': row['status'], 'created_at': row['created_at'],
         'started_at': row['started_at'], 'completed_at': row['completed_at'],
         'case': case.model_dump(mode='json'), 'defense': json.loads(row['defense_json']) if row['defense_json'] else None,
